@@ -70,7 +70,7 @@ FROM debian:bookworm-slim AS tui
 LABEL org.opencontainers.image.title="mcpg-inspector-tui" \
       org.opencontainers.image.description="MCP inspector for mcpg — interactive terminal client" \
       org.opencontainers.image.licenses="Apache-2.0"
-RUN apt-get update \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 10001 mcpg
@@ -89,7 +89,7 @@ FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="mcpg-inspector" \
       org.opencontainers.image.description="MCP inspector for mcpg — web UI and API" \
       org.opencontainers.image.licenses="Apache-2.0"
-RUN apt-get update \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 10001 mcpg
