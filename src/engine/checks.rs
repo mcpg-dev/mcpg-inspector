@@ -215,7 +215,135 @@ const CHECKS: &[Check] = &[
             })
         },
     },
+    Check {
+        id: "server-card",
+        description: "a Server Card, when served, follows the v1 card schema (SEP-2127)",
+        run: |client, url| {
+            let request = client
+                .get(format!("{}/server-card", url.trim_end_matches('/')))
+                .header("accept", SERVER_CARD_MEDIA_TYPE);
+            Box::pin(async move {
+                match request.send().await {
+                    // A card is optional: a server without one passes.
+                    Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) => (
+                        Outcome::Pass,
+                        Some("no Server Card served (optional)".to_owned()),
+                    ),
+                    Ok(resp) if resp.status().is_success() => {
+                        let header = |name: &str| {
+                            resp.headers()
+                                .get(name)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned)
+                        };
+                        let content_type = header("content-type");
+                        let cors = header("access-control-allow-origin");
+                        let body = resp.text().await.unwrap_or_default();
+                        let problems =
+                            server_card_problems(content_type.as_deref(), cors.as_deref(), &body);
+                        if problems.is_empty() {
+                            (Outcome::Pass, None)
+                        } else {
+                            (Outcome::Fail, Some(problems.join("; ")))
+                        }
+                    }
+                    Ok(resp) => (
+                        Outcome::Fail,
+                        Some(format!(
+                            "expected a card or a 404, got HTTP {}",
+                            resp.status()
+                        )),
+                    ),
+                    Err(e) => (Outcome::Fail, Some(e.to_string())),
+                }
+            })
+        },
+    },
 ];
+
+/// The media type of a Server Card.
+const SERVER_CARD_MEDIA_TYPE: &str = "application/mcp-server-card+json";
+/// The `$schema` of a v1 Server Card.
+const SERVER_CARD_SCHEMA: &str =
+    "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json";
+
+/// What a served Server Card gets wrong: its media type, its CORS header,
+/// and the required members and formats of the v1 card schema.
+fn server_card_problems(
+    content_type: Option<&str>,
+    allow_origin: Option<&str>,
+    body: &str,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !content_type.is_some_and(|t| t.trim_start().starts_with(SERVER_CARD_MEDIA_TYPE)) {
+        problems.push(format!(
+            "Content-Type is {}, not {SERVER_CARD_MEDIA_TYPE}",
+            content_type.unwrap_or("absent")
+        ));
+    }
+    if allow_origin.is_none() {
+        problems.push("no Access-Control-Allow-Origin header".to_owned());
+    }
+    let card: Value = match serde_json::from_str(body) {
+        Ok(card @ Value::Object(_)) => card,
+        _ => {
+            problems.push("the body is not a JSON object".to_owned());
+            return problems;
+        }
+    };
+    if card["$schema"] != SERVER_CARD_SCHEMA {
+        problems.push(format!("$schema is not {SERVER_CARD_SCHEMA}"));
+    }
+    let name_ok = card["name"].as_str().is_some_and(|name| {
+        name.split_once('/').is_some_and(|(namespace, server)| {
+            (3..=200).contains(&name.len())
+                && !namespace.is_empty()
+                && !server.is_empty()
+                && namespace
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                && server
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    });
+    if !name_ok {
+        problems.push("name is not a namespace/name of 3 to 200 characters".to_owned());
+    }
+    let text_ok = |v: &Value, required: bool| match v.as_str() {
+        Some(t) => (1..=100).contains(&t.chars().count()),
+        None => !required && v.is_null(),
+    };
+    if !text_ok(&card["description"], true) {
+        problems.push("description is not 1 to 100 characters".to_owned());
+    }
+    if !text_ok(&card["title"], false) {
+        problems.push("title is not 1 to 100 characters".to_owned());
+    }
+    if !card["version"]
+        .as_str()
+        .is_some_and(|v| !v.is_empty() && v.len() <= 255)
+    {
+        problems.push("version is not a string of at most 255 characters".to_owned());
+    }
+    match &card["remotes"] {
+        Value::Null => {}
+        Value::Array(remotes) => {
+            for (i, remote) in remotes.iter().enumerate() {
+                if !matches!(remote["type"].as_str(), Some("sse" | "streamable-http")) {
+                    problems.push(format!("remotes[{i}].type is not sse or streamable-http"));
+                }
+                if !remote["url"].as_str().is_some_and(|u| {
+                    u.starts_with("https://") || u.starts_with("http://") || u.starts_with('{')
+                }) {
+                    problems.push(format!("remotes[{i}].url is not a URL"));
+                }
+            }
+        }
+        _ => problems.push("remotes is not an array".to_owned()),
+    }
+    problems
+}
 
 fn post(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
     client
@@ -273,6 +401,39 @@ mod tests {
         );
         assert_eq!(jsonrpc_error_code(r#"{"result":{}}"#), None);
         assert_eq!(jsonrpc_error_code("not json at all"), None);
+    }
+
+    #[test]
+    fn a_server_card_is_held_to_the_v1_card_schema() {
+        let good = json!({
+            "$schema": SERVER_CARD_SCHEMA,
+            "name": "com.example/weather",
+            "version": "1.0.0",
+            "description": "Weather forecasts",
+            "remotes": [{"type": "streamable-http", "url": "https://example.com/mcp"}],
+        })
+        .to_string();
+        assert!(server_card_problems(Some(SERVER_CARD_MEDIA_TYPE), Some("*"), &good).is_empty());
+
+        let problems = server_card_problems(Some("application/json"), None, &good);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+
+        let bad = json!({
+            "$schema": "https://example.com/other.json",
+            "name": "weather",
+            "version": "",
+            "description": "",
+            "title": "",
+            "remotes": [{"type": "stdio", "url": "file:///x"}],
+        })
+        .to_string();
+        let problems = server_card_problems(Some(SERVER_CARD_MEDIA_TYPE), Some("*"), &bad);
+        assert_eq!(problems.len(), 7, "{problems:?}");
+
+        assert_eq!(
+            server_card_problems(Some(SERVER_CARD_MEDIA_TYPE), Some("*"), "[]"),
+            vec!["the body is not a JSON object".to_owned()]
+        );
     }
 
     /// The suite runs after a successful connect, but it builds its own
