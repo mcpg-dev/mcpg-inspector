@@ -71,6 +71,7 @@ pub fn client_metadata(public_url: &str) -> serde_json::Value {
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_methods_supported": ["none"],
         "scope": "openid profile email",
     })
 }
