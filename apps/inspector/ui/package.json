@@ -15,14 +15,14 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.0",
     "@mcpg/ui": "workspace:*",
     "@tanstack/react-query": "^5.108.4",
-    "lucide-react": "^1.78.0",
+    "lucide-react": "^1.85.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^20.19.43",
-    "@types/react": "~19.3.0",
+    "@types/react": "~19.3.3",
     "@types/react-dom": "~19.3.0",
     "@vitejs/plugin-react": "^6.1.1",
     "tailwindcss": "^4.3.5",
