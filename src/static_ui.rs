@@ -33,6 +33,29 @@ fn with_token(html: &str, token: &str) -> String {
     }
 }
 
+/// Rewritten `index.html` for an instance served under `base` (e.g.
+/// `/inspector`, or `""` at the root). The bundle is built with relative
+/// asset URLs, which the shell cannot keep: it is served at any path the SPA
+/// owns, so `./assets/` would resolve against that path. They become
+/// `{base}/assets/`, and under a path the page also learns the base as
+/// `window.__INSPECTOR_BASE__` for its API calls.
+fn with_base(html: &str, base: &str) -> String {
+    let html = html
+        .replace("src=\"./assets/", &format!("src=\"{base}/assets/"))
+        .replace("href=\"./assets/", &format!("href=\"{base}/assets/"));
+    if base.is_empty() {
+        return html;
+    }
+    let encoded = serde_json::to_string(base)
+        .unwrap_or_else(|_| "\"\"".to_owned())
+        .replace('<', "\\u003c");
+    let script = format!("<script>window.__INSPECTOR_BASE__ = {encoded};</script>");
+    match html.find("</head>") {
+        Some(idx) => format!("{}{script}{}", &html[..idx], &html[idx..]),
+        None => format!("{script}{html}"),
+    }
+}
+
 fn html_response(body: String) -> Response {
     use axum::response::IntoResponse;
     (
@@ -61,14 +84,12 @@ mod bundled {
     /// reads it from disk while compiling.
     static UI_DIR: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
 
-    pub fn index(token: &str) -> Response {
-        match UI_DIR.get_file("index.html") {
-            Some(file) => {
-                let html = String::from_utf8_lossy(file.contents());
-                super::html_response(super::with_token(&html, token))
-            }
-            None => super::html_response(super::with_token(super::FALLBACK_HTML, token)),
-        }
+    pub fn index(token: &str, base: &str) -> Response {
+        let html = match UI_DIR.get_file("index.html") {
+            Some(file) => String::from_utf8_lossy(file.contents()).into_owned(),
+            None => super::FALLBACK_HTML.to_owned(),
+        };
+        super::html_response(super::with_token(&super::with_base(&html, base), token))
     }
 
     pub async fn asset(Path(path): Path<String>) -> Response {
@@ -126,8 +147,11 @@ mod bundled {
     use axum::http::StatusCode;
     use axum::response::{IntoResponse, Response};
 
-    pub fn index(token: &str) -> Response {
-        super::html_response(super::with_token(super::FALLBACK_HTML, token))
+    pub fn index(token: &str, base: &str) -> Response {
+        super::html_response(super::with_token(
+            &super::with_base(super::FALLBACK_HTML, base),
+            token,
+        ))
     }
 
     pub async fn asset(Path(_): Path<String>) -> Response {
@@ -154,6 +178,33 @@ mod tests {
         let out = with_token("<head></head>", "</script><script>alert(1)</script>");
         assert!(!out.contains("</script><script>alert(1)"));
         assert!(out.contains("\\u003c/script>"));
+    }
+
+    #[test]
+    fn a_base_path_moves_the_assets_and_reaches_the_page() {
+        let html = "<head><script type=\"module\" src=\"./assets/i.js\"></script>\
+                    <link rel=\"stylesheet\" href=\"./assets/i.css\"></head>";
+        let out = with_base(html, "/inspector");
+        assert!(out.contains("src=\"/inspector/assets/i.js\""), "{out}");
+        assert!(out.contains("href=\"/inspector/assets/i.css\""), "{out}");
+        assert!(
+            out.contains("window.__INSPECTOR_BASE__ = \"/inspector\""),
+            "{out}"
+        );
+
+        let root = with_base(html, "");
+        assert!(root.contains("src=\"/assets/i.js\""), "{root}");
+        assert!(root.contains("href=\"/assets/i.css\""), "{root}");
+        assert!(!root.contains("__INSPECTOR_BASE__"), "{root}");
+    }
+
+    /// The committed shell is what the rewrite expects: relative asset URLs.
+    #[cfg(feature = "embedded-ui")]
+    #[test]
+    fn the_committed_shell_uses_relative_asset_urls() {
+        let html = include_str!("../static/index.html");
+        assert!(html.contains("src=\"./assets/"), "{html}");
+        assert!(!html.contains("src=\"/assets/"), "{html}");
     }
 
     #[test]

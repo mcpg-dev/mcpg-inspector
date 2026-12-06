@@ -10,8 +10,13 @@
 declare global {
   interface Window {
     __INSPECTOR_TOKEN__?: string;
+    /** The path the server is mounted under, e.g. `/inspector`; unset at the root. */
+    __INSPECTOR_BASE__?: string;
   }
 }
+
+/** Prefix for every server URL the page builds. */
+export const base = window.__INSPECTOR_BASE__ ?? '';
 
 function readToken(): string {
   if (window.__INSPECTOR_TOKEN__) return window.__INSPECTOR_TOKEN__;
@@ -35,7 +40,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (init?.body) headers.set('Content-Type', 'application/json');
-  const resp = await fetch(`/api/v1${path}`, { ...init, headers });
+  const resp = await fetch(`${base}/api/v1${path}`, { ...init, headers });
   if (!resp.ok) {
     const body = await resp.json().catch(() => null);
     throw new ApiError(
@@ -308,7 +313,7 @@ export const api = {
     return body.result?.completion?.values ?? [];
   },
   exportUrl: (id: string) =>
-    `/api/v1/targets/${encodeURIComponent(id)}/export${token ? `?token=${encodeURIComponent(token)}` : ''}`,
+    `${base}/api/v1/targets/${encodeURIComponent(id)}/export${token ? `?token=${encodeURIComponent(token)}` : ''}`,
   /**
    * Changes the target pushes. A held-open stream, unlike everything
    * else here — see the pane for why that is the one stateful surface.
@@ -318,7 +323,7 @@ export const api = {
     if (uris.trim()) params.set('uris', uris.trim());
     if (token) params.set('token', token);
     return new EventSource(
-      `/api/v1/targets/${encodeURIComponent(id)}/subscribe?${params}`,
+      `${base}/api/v1/targets/${encodeURIComponent(id)}/subscribe?${params}`,
     );
   },
   /**
@@ -329,7 +334,7 @@ export const api = {
     const params = new URLSearchParams({ name, arguments: JSON.stringify(args ?? {}) });
     if (token) params.set('token', token);
     return new EventSource(
-      `/api/v1/targets/${encodeURIComponent(id)}/event-streams?${params}`,
+      `${base}/api/v1/targets/${encodeURIComponent(id)}/event-streams?${params}`,
     );
   },
   /** What this target's webhook callbacks took and its event streams sent. */
@@ -342,7 +347,7 @@ export const api = {
    */
   events: (id: string, since: number): EventSource =>
     new EventSource(
-      `/api/v1/targets/${encodeURIComponent(id)}/events?since=${since}` +
+      `${base}/api/v1/targets/${encodeURIComponent(id)}/events?since=${since}` +
         (token ? `&token=${encodeURIComponent(token)}` : ''),
     ),
 };

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ApiError, api } from '@/lib/api';
+import { ApiError, api, base } from '@/lib/api';
 import { bootTarget } from '@/lib/boot-target';
 import { ToolsPane } from '@/components/ToolsPane';
 import { ResourcesPane } from '@/components/ResourcesPane';
@@ -148,7 +148,7 @@ export function App() {
           // only — a local run has no sign-in and never returns this code.
           signInHref={
             addTarget.error instanceof ApiError && addTarget.error.code === 'sign_in_required'
-              ? `/auth/login?next=${encodeURIComponent(window.location.pathname)}`
+              ? `${base}/auth/login?next=${encodeURIComponent(window.location.pathname)}`
               : undefined
           }
           busy={addTarget.isPending}

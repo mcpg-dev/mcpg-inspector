@@ -54,7 +54,7 @@ impl AuthPolicy {
     /// derived from the public URL rather than from the bind (the bind is
     /// behind a proxy and is never what a browser sends).
     pub fn oidc(hosted: Arc<super::hosted::HostedAuth>) -> Self {
-        let allowed_origins = vec![hosted.public_url().to_owned()];
+        let allowed_origins = vec![hosted.origin()];
         Self::Oidc {
             hosted,
             allowed_origins,

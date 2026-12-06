@@ -97,10 +97,14 @@ struct Pending {
 
 pub struct HostedAuth {
     client: OidcClient,
-    /// Public origin this instance is reached at, e.g.
-    /// `https://inspector.mcpg.cloud`. The redirect URI and the cookie's
-    /// `Secure` attribute both derive from it.
+    /// Public URL this instance is reached at, e.g.
+    /// `https://inspector.mcpg.cloud` or `https://mcpg.cloud/inspector`. The
+    /// redirect URI, the base path and the cookie's `Secure` attribute all
+    /// derive from it.
     public_url: String,
+    /// The path part of `public_url` without a trailing `/` (`""` at the
+    /// root). Every route, the cookie and every redirect live under it.
+    base_path: String,
     sessions: RwLock<HashMap<String, Arc<UserSession>>>,
     pending: Mutex<HashMap<String, Pending>>,
     frame_buffer: usize,
@@ -149,9 +153,11 @@ impl HostedAuth {
     ) -> Self {
         let public_url = public_url.trim_end_matches('/').to_owned();
         let redirect_uri = format!("{public_url}/auth/callback");
+        let base_path = base_path_of(&public_url);
         Self {
             client: OidcClient::new(issuer, client_id, client_secret, redirect_uri),
             public_url,
+            base_path,
             sessions: RwLock::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             frame_buffer,
@@ -188,6 +194,30 @@ impl HostedAuth {
         &self.public_url
     }
 
+    /// The path this instance is served under, `""` at the root.
+    pub fn base_path(&self) -> &str {
+        &self.base_path
+    }
+
+    /// `scheme://host[:port]` of the public URL: what a browser sends as
+    /// `Origin`, which never carries a path.
+    pub fn origin(&self) -> String {
+        match url::Url::parse(&self.public_url) {
+            Ok(u) => u.origin().ascii_serialization(),
+            Err(_) => self.public_url.clone(),
+        }
+    }
+
+    /// The page a browser lands on when no other destination applies, and
+    /// the cookie's `Path` (which also matches every path beneath it).
+    pub fn home(&self) -> String {
+        if self.base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            self.base_path.clone()
+        }
+    }
+
     /// `Secure` is set for an https origin and omitted otherwise, because a
     /// browser silently drops a `Secure` cookie on plain http and the
     /// session would appear to succeed and then not exist.
@@ -211,7 +241,7 @@ impl HostedAuth {
             Pending {
                 pkce,
                 created: Instant::now(),
-                next: safe_next(next),
+                next: safe_next(next).unwrap_or_else(|| self.home()),
             },
         );
         Ok(url.to_string())
@@ -410,15 +440,27 @@ impl HostedAuth {
         // redirect back from the provider, and must not ride a cross-site
         // subrequest.
         format!(
-            "{SESSION_COOKIE}={id}; HttpOnly{secure}; SameSite=Lax; Path=/; Max-Age={}",
+            "{SESSION_COOKIE}={id}; HttpOnly{secure}; SameSite=Lax; Path={}; Max-Age={}",
+            self.home(),
             max_age.as_secs()
         )
     }
 
     pub fn clearing_cookie(&self) -> String {
         let secure = if self.cookie_secure() { "; Secure" } else { "" };
-        format!("{SESSION_COOKIE}=; HttpOnly{secure}; SameSite=Lax; Path=/; Max-Age=0")
+        format!(
+            "{SESSION_COOKIE}=; HttpOnly{secure}; SameSite=Lax; Path={}; Max-Age=0",
+            self.home()
+        )
     }
+}
+
+/// The path of `public_url` without a trailing `/`; `""` when it has none
+/// or does not parse.
+fn base_path_of(public_url: &str) -> String {
+    url::Url::parse(public_url)
+        .map(|u| u.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default()
 }
 
 /// Read the session id out of a `Cookie` header.
@@ -433,19 +475,17 @@ pub fn session_from_cookies(header: Option<&str>) -> Option<String> {
 ///
 /// Anything that could leave this origin — an absolute URL, a
 /// scheme-relative `//host`, a backslash some browsers normalize to `/` — is
-/// replaced by `/`. A login endpoint that forwards to an attacker-supplied
-/// URL is an open redirect, and it is worth more here than usual because the
-/// user has just been asked to trust the page.
-fn safe_next(next: &str) -> String {
+/// refused (`None`, and the caller goes home instead). A login endpoint that
+/// forwards to an attacker-supplied URL is an open redirect, and it is worth
+/// more here than usual because the user has just been asked to trust the
+/// page.
+fn safe_next(next: &str) -> Option<String> {
     let candidate = next.trim();
-    if candidate.starts_with('/')
+    (candidate.starts_with('/')
         && !candidate.starts_with("//")
         && !candidate.starts_with("/\\")
-        && !candidate.contains('\\')
-    {
-        return candidate.to_owned();
-    }
-    "/".to_owned()
+        && !candidate.contains('\\'))
+    .then(|| candidate.to_owned())
 }
 
 #[cfg(test)]
@@ -670,11 +710,11 @@ mod tests {
     }
 
     /// The post-login redirect is attacker-influenced, so anything that
-    /// could leave this origin collapses to `/`.
+    /// could leave this origin is refused.
     #[test]
     fn the_post_login_redirect_cannot_leave_this_origin() {
-        assert_eq!(safe_next("/targets/1"), "/targets/1");
-        assert_eq!(safe_next("/"), "/");
+        assert_eq!(safe_next("/targets/1").as_deref(), Some("/targets/1"));
+        assert_eq!(safe_next("/").as_deref(), Some("/"));
         for hostile in [
             "https://evil.example",
             "//evil.example",
@@ -683,7 +723,37 @@ mod tests {
             "javascript:alert(1)",
             "",
         ] {
-            assert_eq!(safe_next(hostile), "/", "{hostile} must not survive");
+            assert_eq!(safe_next(hostile), None, "{hostile} must not survive");
         }
+    }
+
+    fn auth_under(public_url: &str) -> HostedAuth {
+        HostedAuth::new(
+            "https://idp.example".parse().unwrap(),
+            "mcpg-inspector".to_owned(),
+            None,
+            public_url.to_owned(),
+            100,
+            10,
+            10,
+        )
+    }
+
+    /// Served under a path, the cookie, the home page and the CORS origin
+    /// all follow it; the origin alone never carries the path.
+    #[test]
+    fn a_public_url_with_a_path_scopes_cookie_home_and_origin() {
+        let auth = auth_under("https://mcpg.cloud/inspector/");
+        assert_eq!(auth.base_path(), "/inspector");
+        assert_eq!(auth.home(), "/inspector");
+        assert_eq!(auth.origin(), "https://mcpg.cloud");
+        assert!(auth.session_cookie("abc").contains("; Path=/inspector;"));
+        assert!(auth.clearing_cookie().contains("; Path=/inspector;"));
+
+        let root = auth_under("https://inspector.mcpg.cloud");
+        assert_eq!(root.base_path(), "");
+        assert_eq!(root.home(), "/");
+        assert_eq!(root.origin(), "https://inspector.mcpg.cloud");
+        assert!(root.session_cookie("abc").contains("; Path=/;"));
     }
 }

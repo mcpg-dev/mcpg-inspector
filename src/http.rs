@@ -173,6 +173,21 @@ async fn serve(args: &ServeArgs) -> std::io::Result<()> {
         );
     }
     let app = app.merge(protected);
+    // Under a base path every route nests beneath it; the probes stay at the
+    // root too, because the kubelet dials the pod, not the public URL.
+    let base_path = auth
+        .hosted()
+        .map(|h| h.base_path().to_owned())
+        .unwrap_or_default();
+    let app = if base_path.is_empty() {
+        app
+    } else {
+        Router::new()
+            .route("/healthz", get(healthz))
+            .route("/readyz", get(readyz))
+            .route(&format!("{base_path}/"), get(redirect_to_home))
+            .nest(&base_path, app)
+    };
 
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     let bound = listener.local_addr()?;
@@ -235,6 +250,15 @@ fn resolve_targets(specs: &[String]) -> Result<Vec<crate::engine::target::Target
         .collect()
 }
 
+/// `<base>/` goes to `<base>`, where the nested shell is served.
+async fn redirect_to_home(uri: axum::http::Uri) -> axum::response::Redirect {
+    let path = uri.path().trim_end_matches('/');
+    match uri.query() {
+        Some(q) => axum::response::Redirect::permanent(&format!("{path}?{q}")),
+        None => axum::response::Redirect::permanent(path),
+    }
+}
+
 async fn healthz() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
 }
@@ -254,7 +278,8 @@ async fn index(
         // and OIDC sessions are never revealed to the document.
         AuthPolicy::None { .. } | AuthPolicy::Oidc { .. } => "",
     };
-    crate::static_ui::index(token)
+    let base = state.auth.hosted().map(|h| h.base_path()).unwrap_or("");
+    crate::static_ui::index(token, base)
 }
 
 /// SIGTERM matters here: the gateway supervisor's PDEATHSIG delivers it
@@ -306,7 +331,10 @@ async fn auth_login(
     let Some(hosted) = state.auth.hosted() else {
         return sign_in_unavailable();
     };
-    match hosted.begin(query.next.as_deref().unwrap_or("/")).await {
+    match hosted
+        .begin(query.next.as_deref().unwrap_or_default())
+        .await
+    {
         Ok(url) => axum::response::Redirect::temporary(&url).into_response(),
         Err(e) => {
             tracing::warn!(error = %e, "could not start a sign-in");
@@ -387,7 +415,7 @@ async fn auth_logout(
     }
     (
         [(axum::http::header::SET_COOKIE, hosted.clearing_cookie())],
-        axum::response::Redirect::temporary("/"),
+        axum::response::Redirect::temporary(&hosted.home()),
     )
         .into_response()
 }
